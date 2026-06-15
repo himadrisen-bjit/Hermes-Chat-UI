@@ -1,0 +1,205 @@
+﻿@inherits LayoutComponentBase
+
+<div class="app-container">
+    <div class="sidebar">
+        <div class="sidebar-header">
+            <h2>⛊ Hermes Chat</h2>
+            <div class="sidebar-buttons">
+                <button class="btn-new-chat" @onclick="CreateNewSession">+ New Chat</button>
+                <button class="btn-temp-chat" @onclick="CreateTempSession">⚡ Temp Chat</button>
+            </div>
+        </div>
+        <div class="session-list">
+            @if (_sessions is not null)
+            {
+                @foreach (var s in _sessions)
+                {
+                    <div class="session-item @(s.Id == _activeSessionId ? "active" : "") @(s.IsTemporary ? "temporary" : "")"
+                         @onclick="() => SelectSession(s.Id)">
+                        @if (_renamingSessionId == s.Id)
+                        {
+                            <div class="session-rename" @onclick:stopPropagation="true">
+                                <input class="rename-input" @ref="_renameInput"
+                                       @bind="_renameText" @bind:event="oninput"
+                                       @onkeydown="OnRenameKeyDown"
+                                       @onblur="() => CommitRename(s.Id)" />
+                                <button class="rename-save" @onclick:stopPropagation="true"
+                                        @onclick="() => CommitRename(s.Id)">✓</button>
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="session-title"
+                                 @ondblclick:stopPropagation="true"
+                                 @ondblclick="() => StartRename(s)">@s.Title</div>
+                        }
+                        <div class="session-meta">
+                            <span class="model-badge">@FormatModelShort(s.Model)</span>
+                            @if (s.IsTemporary)
+                            {
+                                <span class="temp-badge">⚡ temp</span>
+                            }
+                            <span class="cost-badge">$@s.TotalCost.ToString("F4")</span>
+                        </div>
+                        <div class="session-actions">
+                            <button class="btn-rename" @onclick:stopPropagation="true"
+                                    @onclick="() => StartRename(s)" title="Rename">✎</button>
+                            <button class="btn-delete" @onclick:stopPropagation="true"
+                                    @onclick="() => ConfirmDelete(s.Id, s.Title)" title="Delete">×</button>
+                        </div>
+                    </div>
+                }
+            }
+        </div>
+    </div>
+
+    <div class="main-content">
+        @Body
+    </div>
+</div>
+
+<!-- Delete Confirmation Dialog -->
+@if (_showDeleteConfirm)
+{
+    <div class="approval-overlay">
+        <div class="approval-dialog" style="max-width: 400px;">
+            <div class="approval-header">
+                <span class="approval-icon">🗑️</span>
+                <h3>Delete Chat?</h3>
+            </div>
+            <div class="approval-body">
+                <p class="approval-description">
+                    Are you sure you want to delete "<strong>@_deleteTargetName</strong>"?
+                    This cannot be undone.
+                </p>
+            </div>
+            <div class="approval-actions">
+                <button class="btn-deny" @onclick="() => _showDeleteConfirm = false">Cancel</button>
+                <button class="btn-approve" style="background: var(--error);"
+                        @onclick="ExecuteDelete">🗑️ Delete</button>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Inject] private IChatService ChatService { get; set; } = default!;
+    [Inject] private NavigationManager Nav { get; set; } = default!;
+
+    private IEnumerable<ChatSession>? _sessions;
+    private Guid? _activeSessionId;
+
+    // Rename state
+    private Guid? _renamingSessionId;
+    private string _renameText = "";
+    private ElementReference _renameInput;
+
+    // Delete confirmation state
+    private bool _showDeleteConfirm;
+    private Guid _deleteTargetId;
+    private string _deleteTargetName = "";
+
+    protected override async Task OnInitializedAsync()
+    {
+        await LoadSessions();
+    }
+
+    private async Task LoadSessions()
+    {
+        _sessions = await ChatService.GetSessionsAsync();
+    }
+
+    private async Task CreateNewSession()
+    {
+        var session = await ChatService.CreateSessionAsync();
+        await LoadSessions();
+        Nav.NavigateTo($"/chat/{session.Id}");
+    }
+
+    private async Task CreateTempSession()
+    {
+        var session = await ChatService.CreateSessionAsync(title: "⚡ Temp Chat", isTemporary: true);
+        // Don't reload sessions — temp chats don't appear in sidebar
+        Nav.NavigateTo($"/chat/{session.Id}");
+    }
+
+    private void SelectSession(Guid id)
+    {
+        _activeSessionId = id;
+        Nav.NavigateTo($"/chat/{id}");
+    }
+
+    // ── Rename ──────────────────────────────────────────────────
+
+    private async Task StartRename(ChatSession session)
+    {
+        _renamingSessionId = session.Id;
+        _renameText = session.Title;
+        StateHasChanged();
+        await Task.Delay(50); // Let the input render
+        try { await _renameInput.FocusAsync(); } catch { }
+    }
+
+    private async Task CommitRename(Guid sessionId)
+    {
+        if (_renamingSessionId != sessionId) return;
+
+        var newTitle = _renameText?.Trim();
+        _renamingSessionId = null;
+
+        if (!string.IsNullOrEmpty(newTitle))
+        {
+            await ChatService.RenameSessionAsync(sessionId, newTitle);
+            await LoadSessions();
+            StateHasChanged();
+        }
+    }
+
+    private async Task OnRenameKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter" && _renamingSessionId.HasValue)
+        {
+            await CommitRename(_renamingSessionId.Value);
+        }
+        else if (e.Key == "Escape")
+        {
+            _renamingSessionId = null;
+            StateHasChanged();
+        }
+    }
+
+    // ── Delete ──────────────────────────────────────────────────
+
+    private void ConfirmDelete(Guid id, string name)
+    {
+        _deleteTargetId = id;
+        _deleteTargetName = name;
+        _showDeleteConfirm = true;
+    }
+
+    private async Task ExecuteDelete()
+    {
+        _showDeleteConfirm = false;
+        await ChatService.DeleteSessionAsync(_deleteTargetId);
+        await LoadSessions();
+        if (_activeSessionId == _deleteTargetId)
+        {
+            _activeSessionId = null;
+            Nav.NavigateTo("/");
+        }
+    }
+
+    private static string FormatModelShort(string model) => model switch
+    {
+        var s when s.Contains("sonnet") => "Sonnet",
+        var s when s.Contains("opus") => "Opus",
+        var s when s.Contains("haiku") => "Haiku",
+        var s when s.Contains("gpt-4o-mini") => "4o-mini",
+        var s when s.Contains("gpt-4o") => "GPT-4o",
+        var s when s.Contains("gpt-4") => "GPT-4",
+        var s when s.Contains("deepseek") => "DeepSeek",
+        var s when s.Contains("gemini") => "Gemini",
+        var s when s.Contains("mimo") => "MiMo",
+        _ => model.Length > 10 ? model[..10] : model
+    };
+}

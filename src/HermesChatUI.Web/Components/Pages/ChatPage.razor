@@ -1,0 +1,390 @@
+@page "/chat/{SessionId:guid}"
+@rendermode InteractiveServer
+@using System.Threading
+@implements IDisposable
+
+<div class="chat-container">
+    <!-- Header -->
+    <div class="chat-header">
+        <div class="chat-header-left">
+            <h3>@(_session?.Title ?? "Loading...")</h3>
+            @if (_session?.IsTemporary == true)
+            {
+                <span class="temp-badge">⚡ Temporary</span>
+            }
+            @if (_isRunning)
+            {
+                <span class="run-badge running">⟳ Running</span>
+            }
+        </div>
+        <div class="chat-header-right">
+            <!-- Model Selector -->
+            <div class="model-selector-wrapper">
+                <select class="model-select" @onchange="OnModelChanged" value="@_selectedModel">
+                    @if (_models is not null)
+                    {
+                        @foreach (var group in _models.GroupBy(m => m.Provider).OrderBy(g => g.Key))
+                        {
+                            <optgroup label="@group.Key">
+                                @foreach (var m in group)
+                                {
+                                    <option value="@m.Id">@m.Name</option>
+                                }
+                            </optgroup>
+                        }
+                    }
+                </select>
+                @if (_selectedModelInfo is not null)
+                {
+                    <div class="model-tooltip">
+                        <span>@_selectedModelInfo.Provider</span>
+                        @if (_selectedModelInfo.ContextWindow > 0)
+                        {
+                            <span>· @((_selectedModelInfo.ContextWindow / 1000))k ctx</span>
+                        }
+                        @if (_selectedModelInfo.InputCostPer1K > 0)
+                        {
+                            <span>· $@_selectedModelInfo.InputCostPer1K.ToString("F4")/1k in</span>
+                        }
+                    </div>
+                }
+            </div>
+
+            <!-- Token Stats -->
+            <div class="cost-display">
+                <div class="token-row">
+                    <span class="token-label">Input:</span>
+                    <span class="token-value">@FormatNumber(_session?.TotalPromptTokens ?? 0)</span>
+                </div>
+                <div class="token-row">
+                    <span class="token-label">Output:</span>
+                    <span class="token-value">@FormatNumber(_session?.TotalCompletionTokens ?? 0)</span>
+                </div>
+                @if ((_session?.TotalCacheReadTokens ?? 0) > 0)
+                {
+                    <div class="token-row cache">
+                        <span class="token-label">Cache:</span>
+                        <span class="token-value">@FormatNumber(_session?.TotalCacheReadTokens ?? 0)</span>
+                    </div>
+                }
+                <div class="token-row total">
+                    <span class="token-label">Cost:</span>
+                    <span class="token-value cost-amount">$@(_session?.TotalCost.ToString("F6") ?? "0.000000")</span>
+                </div>
+            </div>
+
+            @if (_isRunning)
+            {
+                <button class="btn-stop" @onclick="StopRun" title="Stop run">■ Stop</button>
+            }
+        </div>
+    </div>
+
+    <!-- Messages -->
+    <div class="messages-area" @ref="_messagesDiv">
+        @if (_session?.Messages is not null)
+        {
+            @foreach (var msg in _session.Messages)
+            {
+                <div class="message @(msg.Role == MessageRole.User ? "user" : "assistant")">
+                    <div class="message-avatar">
+                        @(msg.Role == MessageRole.User ? "👤" : "⛊")
+                    </div>
+                    <div class="message-body">
+                        <div class="message-content">@msg.Content</div>
+                        @if (msg.Role == MessageRole.Assistant && msg.PromptTokens > 0)
+                        {
+                            <div class="message-meta">
+                                <span title="Input tokens">↕ @msg.PromptTokens</span>
+                                <span title="Output tokens">↥ @msg.CompletionTokens</span>
+                                @if (msg.CacheReadTokens > 0)
+                                {
+                                    <span title="Cache read tokens" class="cache-hit">⚡ @msg.CacheReadTokens</span>
+                                }
+                                @if (msg.Cost > 0)
+                                {
+                                    <span class="cost-badge">$@msg.Cost.ToString("F6")</span>
+                                }
+                            </div>
+                        }
+                    </div>
+                </div>
+            }
+        }
+
+        @* Live streaming content *@
+        @if (_isRunning && (!string.IsNullOrEmpty(_streamBuffer) || _currentRunEvents.Count > 0))
+        {
+            <div class="message assistant">
+                <div class="message-avatar">⛊</div>
+                <div class="message-body">
+                    @if (!string.IsNullOrEmpty(_streamBuffer))
+                    {
+                        <div class="message-content streaming">@_streamBuffer</div>
+                    }
+                    <RunEventPanel Events="_currentRunEvents" />
+                </div>
+            </div>
+        }
+
+        @if (_isRunning && string.IsNullOrEmpty(_streamBuffer) && _currentRunEvents.Count == 0)
+        {
+            <div class="message assistant">
+                <div class="message-avatar">⛊</div>
+                <div class="message-body">
+                    <div class="typing-indicator"><span></span><span></span><span></span></div>
+                </div>
+            </div>
+        }
+    </div>
+
+    <!-- Input -->
+    <div class="input-area">
+        <textarea class="message-input" @bind="_userInput" @bind:event="oninput"
+                  @onkeydown="OnKeyDown" placeholder="Type your message... (Enter to send, Shift+Enter for newline)"
+                  rows="2" disabled="@_isRunning"></textarea>
+        <button class="btn-send" @onclick="SendMessage" disabled="@(_isRunning || string.IsNullOrWhiteSpace(_userInput))">
+            @(_isRunning ? "⟳" : "➤")
+        </button>
+    </div>
+</div>
+
+<!-- Approval Dialog -->
+<ApprovalDialog IsVisible="_showApproval"
+                ApprovalEvent="_pendingApproval"
+                OnChoice="HandleApproval" />
+
+@code {
+    [Parameter] public Guid SessionId { get; set; }
+    [Inject] private IChatService ChatService { get; set; } = default!;
+
+    private ChatSession? _session;
+    private IReadOnlyList<LlmModel>? _models;
+    private LlmModel? _selectedModelInfo;
+    private string _selectedModel = "";
+    private string _userInput = "";
+    private bool _isRunning;
+    private ElementReference _messagesDiv;
+    private CancellationTokenSource? _cts;
+
+    // Streaming state
+    private string _streamBuffer = "";
+    private List<RunEvent> _currentRunEvents = new();
+
+    // Approval state
+    private bool _showApproval;
+    private RunEvent? _pendingApproval;
+    private string? _activeRunId;
+    private TaskCompletionSource<string>? _approvalTcs;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        _cts?.Cancel();
+        _cts?.Dispose();
+        _cts = new CancellationTokenSource();
+
+        ResetRunState();
+        _session = await ChatService.GetSessionAsync(SessionId);
+        _models ??= await ChatService.GetAvailableModelsAsync(_cts.Token);
+
+        if (_session is not null)
+        {
+            _selectedModel = _session.Model;
+            _selectedModelInfo = _models?.FirstOrDefault(m => m.Id == _selectedModel);
+        }
+
+        StateHasChanged();
+    }
+
+    private void ResetRunState()
+    {
+        _streamBuffer = "";
+        _currentRunEvents.Clear();
+        _showApproval = false;
+        _pendingApproval = null;
+        _activeRunId = null;
+        _approvalTcs = null;
+        _isRunning = false;
+    }
+
+    private async Task SendMessage()
+    {
+        if (string.IsNullOrWhiteSpace(_userInput) || _isRunning) return;
+
+        var input = _userInput.Trim();
+        _userInput = "";
+        _isRunning = true;
+        _streamBuffer = "";
+        _currentRunEvents.Clear();
+        StateHasChanged();
+
+        try
+        {
+            _activeRunId = await ChatService.StartRunAsync(SessionId, input, _cts?.Token ?? CancellationToken.None);
+
+            await foreach (var evt in ChatService.StreamRunEventsAsync(_activeRunId, _cts?.Token ?? CancellationToken.None))
+            {
+                switch (evt.Event)
+                {
+                    case "message.delta":
+                        _streamBuffer += evt.Delta ?? "";
+                        break;
+
+                    case "tool.started":
+                    case "tool.completed":
+                    case "reasoning.available":
+                    case "approval.responded":
+                    case "run.failed":
+                        _currentRunEvents.Add(evt);
+                        break;
+
+                    case "approval.request":
+                        _currentRunEvents.Add(evt);
+                        await WaitForApproval(evt);
+                        break;
+
+                    case "run.completed":
+                        _currentRunEvents.Add(evt);
+                        await ChatService.FinalizeRunAsync(SessionId, evt, _cts?.Token ?? CancellationToken.None);
+                        break;
+                }
+
+                StateHasChanged();
+                await ScrollToBottom();
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _currentRunEvents.Add(new RunEvent
+            {
+                Event = "run.failed",
+                ErrorMessage = $"Connection error: {ex.Message}"
+            });
+        }
+        finally
+        {
+            _isRunning = false;
+            _showApproval = false;
+            _pendingApproval = null;
+            _approvalTcs = null;
+            _activeRunId = null;
+
+            _session = await ChatService.GetSessionAsync(SessionId);
+            _streamBuffer = "";
+            _currentRunEvents.Clear();
+            StateHasChanged();
+        }
+    }
+
+    private async Task WaitForApproval(RunEvent approvalEvent)
+    {
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _approvalTcs = tcs;
+        _pendingApproval = approvalEvent;
+        _showApproval = true;
+        StateHasChanged();
+
+        try
+        {
+            var choice = await tcs.Task.WaitAsync(_cts?.Token ?? CancellationToken.None);
+
+            _showApproval = false;
+            _currentRunEvents.Add(new RunEvent
+            {
+                Event = "approval.submitting",
+                ApprovalDescription = $"Sending approval: {choice}"
+            });
+            StateHasChanged();
+
+            await ChatService.SubmitApprovalAsync(_activeRunId!, choice, _cts?.Token ?? CancellationToken.None);
+
+            _currentRunEvents.Add(new RunEvent
+            {
+                Event = "approval.submitted",
+                ApprovalDescription = $"Approval sent: {choice}"
+            });
+            StateHasChanged();
+        }
+        catch (OperationCanceledException)
+        {
+            _showApproval = false;
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _showApproval = false;
+            _currentRunEvents.Add(new RunEvent
+            {
+                Event = "run.failed",
+                ErrorMessage = $"Approval failed: {ex.Message}"
+            });
+            StateHasChanged();
+        }
+        finally
+        {
+            _approvalTcs = null;
+            _pendingApproval = null;
+        }
+    }
+
+    private Task HandleApproval(string choice)
+    {
+        var tcs = _approvalTcs;
+        if (tcs is not null && !tcs.Task.IsCompleted)
+        {
+            tcs.TrySetResult(choice);
+        }
+        return Task.CompletedTask;
+    }
+
+    private async Task StopRun()
+    {
+        if (_activeRunId is null) return;
+        try
+        {
+            await ChatService.StopRunAsync(_activeRunId, _cts?.Token ?? CancellationToken.None);
+        }
+        catch { }
+    }
+
+    private async Task OnKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter" && !e.ShiftKey)
+        {
+            await SendMessage();
+        }
+    }
+
+    private async Task OnModelChanged(ChangeEventArgs e)
+    {
+        var newModel = e.Value?.ToString() ?? "";
+        _selectedModel = newModel;
+        _selectedModelInfo = _models?.FirstOrDefault(m => m.Id == newModel);
+        var model = _selectedModelInfo;
+        if (model is not null)
+        {
+            await ChatService.UpdateSessionModelAsync(SessionId, newModel, model.Provider);
+            _session = await ChatService.GetSessionAsync(SessionId);
+            StateHasChanged();
+        }
+    }
+
+    private async Task ScrollToBottom()
+    {
+        try { await Task.Delay(30); } catch { }
+    }
+
+    private static string FormatNumber(long n) => n switch
+    {
+        >= 1_000_000 => $"{n / 1_000_000.0:F1}M",
+        >= 1_000 => $"{n / 1_000.0:F1}k",
+        _ => n.ToString("N0")
+    };
+
+    public void Dispose()
+    {
+        _cts?.Cancel();
+        _cts?.Dispose();
+    }
+}

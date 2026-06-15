@@ -1,0 +1,96 @@
+@if (Events.Count > 0)
+{
+    <div class="run-events-panel">
+        @foreach (var evt in Events)
+        {
+            <div class="run-event @GetEventClass(evt)">
+                @switch (evt.Event)
+                {
+                    case "tool.started":
+                        <div class="event-tool">
+                            <span class="event-icon">🔧</span>
+                            <span class="event-text">
+                                Running <strong>@evt.Tool</strong>
+                                @if (!string.IsNullOrEmpty(evt.Preview))
+                                {
+                                    <span class="event-preview">— @Truncate(evt.Preview, 80)</span>
+                                }
+                            </span>
+                            <span class="event-spinner">⟳</span>
+                        </div>
+                        break;
+
+                    case "tool.completed":
+                        <div class="event-tool">
+                            <span class="event-icon">@(evt.Error == true ? "❌" : "✅")</span>
+                            <span class="event-text">
+                                <strong>@evt.Tool</strong>
+                                @if (evt.Duration.HasValue)
+                                {
+                                    <span class="event-duration">@evt.Duration.Value.ToString("F1")s</span>
+                                }
+                            </span>
+                        </div>
+                        break;
+
+                    case "reasoning.available":
+                        <div class="event-reasoning">
+                            <span class="event-icon">💭</span>
+                            <span class="event-text">@Truncate(evt.Text ?? "", 120)</span>
+                        </div>
+                        break;
+
+                    case "approval.request":
+                        <div class="event-approval">
+                            <span class="event-icon">🔒</span>
+                            <span class="event-text">Waiting for approval: <strong>@evt.Tool</strong></span>
+                        </div>
+                        break;
+
+                    case "approval.responded":
+                        <div class="event-approval-resolved">
+                            <span class="event-icon">✓</span>
+                            <span class="event-text">Approved: @evt.Choice</span>
+                        </div>
+                        break;
+
+                    case "message.delta":
+                        @* Deltas are rendered in the message area, not here *@
+                        break;
+
+                    case "run.completed":
+                        <div class="event-complete">
+                            <span class="event-icon">🏁</span>
+                            <span class="event-text">Run completed</span>
+                        </div>
+                        break;
+
+                    case "run.failed":
+                        <div class="event-failed">
+                            <span class="event-icon">⚠️</span>
+                            <span class="event-text">Failed: @evt.ErrorMessage</span>
+                        </div>
+                        break;
+                }
+            </div>
+        }
+    </div>
+}
+
+@code {
+    [Parameter] public List<RunEvent> Events { get; set; } = new();
+
+    private static string GetEventClass(RunEvent evt) => evt.Event switch
+    {
+        "tool.started" => "event-info",
+        "tool.completed" => evt.Error == true ? "event-error" : "event-success",
+        "approval.request" => "event-warning",
+        "approval.responded" => "event-success",
+        "run.completed" => "event-success",
+        "run.failed" => "event-error",
+        _ => "event-info"
+    };
+
+    private static string Truncate(string text, int maxLen) =>
+        text.Length > maxLen ? text[..maxLen] + "..." : text;
+}

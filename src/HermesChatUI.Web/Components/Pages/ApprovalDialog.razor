@@ -1,0 +1,49 @@
+@if (IsVisible && ApprovalEvent is not null)
+{
+    <div class="approval-overlay">
+        <div class="approval-dialog">
+            <div class="approval-header">
+                <span class="approval-icon">🔒</span>
+                <h3>Hermes needs your permission</h3>
+            </div>
+
+            <div class="approval-body">
+                <div class="approval-tool">
+                    <span class="tool-label">Tool:</span>
+                    <code>@(ApprovalEvent.Tool ?? ApprovalEvent.ToolName ?? "unknown")</code>
+                </div>
+
+                @if (!string.IsNullOrEmpty(ApprovalEvent.Preview))
+                {
+                    <div class="approval-preview">
+                        <span class="tool-label">Preview:</span>
+                        <pre>@ApprovalEvent.Preview</pre>
+                    </div>
+                }
+
+                @if (!string.IsNullOrEmpty(ApprovalEvent.ApprovalDescription))
+                {
+                    <div class="approval-description">@ApprovalEvent.ApprovalDescription</div>
+                }
+            </div>
+
+            <div class="approval-actions">
+                <button class="btn-approve" @onclick="AllowOnce">✓ Allow Once</button>
+                <button class="btn-approve-session" @onclick="AllowSession">✓ Allow for Session</button>
+                <button class="btn-approve-always" @onclick="AllowAlways">✓ Always Allow</button>
+                <button class="btn-deny" @onclick="Deny">✗ Deny</button>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public bool IsVisible { get; set; }
+    [Parameter] public RunEvent? ApprovalEvent { get; set; }
+    [Parameter] public EventCallback<string> OnChoice { get; set; }
+
+    private Task AllowOnce() => OnChoice.InvokeAsync("once");
+    private Task AllowSession() => OnChoice.InvokeAsync("session");
+    private Task AllowAlways() => OnChoice.InvokeAsync("always");
+    private Task Deny() => OnChoice.InvokeAsync("deny");
+}
